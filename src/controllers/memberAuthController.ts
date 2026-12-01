@@ -333,12 +333,22 @@ export const getMemberDashboardData = async (req: AuthenticatedMemberRequest, re
     const thirtyDaysAgo = new Date();
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-    const { data: attendance } = await supabaseAdmin
+    const { data: attendance, error: attErr } = await supabaseAdmin
       .from('gym_member_attendance')
-      .select('id, date, check_in_time, check_out_time, status')
+      .select('id, attendance_date, check_in_time, check_out_time, duration, status')
       .eq('member_id', memberId)
-      .gte('date', thirtyDaysAgo.toISOString().split('T')[0])
-      .order('date', { ascending: false });
+      .gte('attendance_date', thirtyDaysAgo.toISOString().split('T')[0])
+      .order('attendance_date', { ascending: false })
+      .order('check_in_time', { ascending: false });
+
+    if (attErr) {
+      console.error('Error fetching member attendance:', attErr);
+    }
+
+    const formattedAttendance = (attendance || []).map((a: any) => ({
+      ...a,
+      date: a.attendance_date,
+    }));
 
     // 3. Fetch Payment Receipts & Invoices
     const { data: payments, error: paymentsErr } = await supabaseAdmin
@@ -491,7 +501,7 @@ export const getMemberDashboardData = async (req: AuthenticatedMemberRequest, re
     res.json({
       member,
       daysRemaining,
-      attendance: attendance || [],
+      attendance: formattedAttendance,
       payments: payments || [],
       workoutPlan: activeWorkoutPlan,
       dietPlan: activeDietPlan,

@@ -65,7 +65,7 @@ export const getStaffByGym = async (req: Request, res: Response) => {
 // POST: Create New Staff (Includes optional Supabase Auth User)
 export const createStaff = async (req: Request, res: Response) => {
     try {
-        const { gym_id, email, password, full_name, role_id, phone, salary, allow_login, join_date } = req.body;
+        const { gym_id, email, password, full_name, role_id, phone, salary, daily_shift_hours, allow_login, join_date } = req.body;
 
         if (!gym_id || !role_id || !full_name) {
             return res.status(400).json({ error: 'Missing required fields: gym_id, role_id, full_name' });
@@ -120,6 +120,10 @@ export const createStaff = async (req: Request, res: Response) => {
         }
 
         // 2. Insert into gym_staff
+        const parsedShiftHours = daily_shift_hours !== undefined && daily_shift_hours !== null && daily_shift_hours !== ''
+            ? Math.max(1, Math.min(24, Number(daily_shift_hours)))
+            : 8;
+
         const newStaff = {
             gym_id,
             user_id: userId,
@@ -127,6 +131,7 @@ export const createStaff = async (req: Request, res: Response) => {
             email,
             phone,
             salary,
+            daily_shift_hours: parsedShiftHours,
             role_id,
             status: 'active',
             is_active: true,
@@ -175,7 +180,7 @@ export const createStaff = async (req: Request, res: Response) => {
 export const updateStaff = async (req: Request, res: Response) => {
     try {
         const staffId = parseInt(req.params.id);
-        const { email, password, full_name, role_id, phone, salary, allow_login, status, join_date } = req.body;
+        const { email, password, full_name, role_id, phone, salary, daily_shift_hours, allow_login, status, join_date } = req.body;
 
         // 1. Get existing staff record
         const { data: existingStaff, error: fetchError } = await supabaseAdmin
@@ -246,11 +251,16 @@ export const updateStaff = async (req: Request, res: Response) => {
         }
 
         // 3. Update gym_staff
+        const parsedShiftHours = daily_shift_hours !== undefined && daily_shift_hours !== null && daily_shift_hours !== ''
+            ? Math.max(1, Math.min(24, Number(daily_shift_hours)))
+            : undefined;
+
         const updates: any = {
             full_name,
             email,
             phone,
             salary,
+            ...(parsedShiftHours !== undefined ? { daily_shift_hours: parsedShiftHours } : {}),
             role_id,
             status,
             user_id: userId,
