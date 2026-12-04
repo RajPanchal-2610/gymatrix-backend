@@ -484,6 +484,17 @@ export const updateGymAttendanceConfig = async (req: AuthenticatedRequest, res: 
             return;
         }
 
+        const hasQrPermission =
+            req.permissions?.includes('*') ||
+            req.permissions?.includes('manage_attendance_qr') ||
+            req.permissions?.includes('manage_attendance') ||
+            req.permissions?.includes('edit_gym_settings');
+
+        if (!hasQrPermission) {
+            res.status(403).json({ error: 'You do not have permission to update QR attendance settings' });
+            return;
+        }
+
         const { latitude, longitude, radius_meters, geofence_enabled } = req.body;
 
         const { data: gym, error } = await supabaseAdmin
@@ -541,6 +552,17 @@ export const regenerateAttendanceToken = async (req: AuthenticatedRequest, res: 
         const gymId = req.gymId || (req.body.gymId ? parseInt(req.body.gymId, 10) : null);
         if (!gymId) {
             res.status(401).json({ error: 'Unauthorized: Gym ID required' });
+            return;
+        }
+
+        const hasQrPermission =
+            req.permissions?.includes('*') ||
+            req.permissions?.includes('manage_attendance_qr') ||
+            req.permissions?.includes('manage_attendance') ||
+            req.permissions?.includes('edit_gym_settings');
+
+        if (!hasQrPermission) {
+            res.status(403).json({ error: 'You do not have permission to regenerate the attendance QR token' });
             return;
         }
 
@@ -1246,8 +1268,11 @@ export const getAllStaffAttendanceRequests = async (req: AuthenticatedRequest, r
 
         const hasManagePermission =
             req.permissions?.includes('*') ||
+            req.permissions?.includes('view_punch_requests') ||
+            req.permissions?.includes('review_punch_requests') ||
             req.permissions?.includes('mark_attendance') ||
             req.permissions?.includes('view_staff_attendance') ||
+            req.permissions?.includes('manage_staff_attendance') ||
             req.permissions?.includes('edit_staff');
 
         if (!hasManagePermission) {
@@ -1330,6 +1355,8 @@ export const reviewStaffAttendanceRequest = async (req: AuthenticatedRequest, re
 
         const hasApprovePermission =
             req.permissions?.includes('*') ||
+            req.permissions?.includes('review_punch_requests') ||
+            req.permissions?.includes('manage_staff_attendance') ||
             req.permissions?.includes('mark_attendance') ||
             req.permissions?.includes('edit_staff');
 
