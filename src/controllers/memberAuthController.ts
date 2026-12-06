@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { supabaseAdmin } from '../lib/supabase';
 import { AuthenticatedMemberRequest } from '../middleware/memberAuthMiddleware';
+import { checkGymSubscriptionActive } from '../utils/gymSubscriptionCheck';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'gymatrix_member_jwt_secret_2026_super_secure';
 
@@ -53,6 +54,14 @@ export const registerMember = async (req: Request, res: Response) => {
         });
       }
 
+      const gymCheck = await checkGymSubscriptionActive(existing.gym_id);
+      if (!gymCheck.allowed) {
+        return res.status(403).json({
+          error: gymCheck.message,
+          code: gymCheck.code || 'GYM_SUBSCRIPTION_INACTIVE',
+        });
+      }
+
       // Member was pre-added by gym staff, now activating their password
       const { data: updatedMember, error: updateErr } = await supabaseAdmin
         .from('gym_members')
@@ -80,6 +89,14 @@ export const registerMember = async (req: Request, res: Response) => {
           .limit(1)
           .maybeSingle();
         targetGymId = defaultGym?.id || 1;
+      }
+
+      const gymCheck = await checkGymSubscriptionActive(targetGymId);
+      if (!gymCheck.allowed) {
+        return res.status(403).json({
+          error: gymCheck.message,
+          code: gymCheck.code || 'GYM_SUBSCRIPTION_INACTIVE',
+        });
       }
 
       const { data: newMember, error: insertErr } = await supabaseAdmin
@@ -206,6 +223,15 @@ export const loginMember = async (req: Request, res: Response) => {
     const isPasswordValid = await bcrypt.compare(password, member.password_hash);
     if (!isPasswordValid) {
       return res.status(401).json({ error: 'Incorrect password. Please try again.' });
+    }
+
+    // Block member login if the gym is inactive or its owner's subscription has ended
+    const gymCheck = await checkGymSubscriptionActive(member.gym_id);
+    if (!gymCheck.allowed) {
+      return res.status(403).json({
+        error: gymCheck.message,
+        code: gymCheck.code || 'GYM_SUBSCRIPTION_INACTIVE',
+      });
     }
 
     // Update last_login timestamp asynchronously
@@ -614,7 +640,7 @@ export const submitPaymentReference = async (req: AuthenticatedMemberRequest, re
         .insert({
           gym_id: gymId,
           title: 'UPI Payment Verification Requested',
-          message: `${memberName} submitted UPI payment of ₹${Number(amount || 0).toLocaleString()} (UTR: ${cleanUtr}). Please verify and approve it in Payments.`,
+          message: `${memberName} (#${memberId}) submitted UPI payment of ₹${Number(amount || 0).toLocaleString()} (UTR: ${cleanUtr}). Please verify and approve it in Payments.`,
           type: 'payment'
         });
     } catch (notifErr) {

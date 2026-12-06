@@ -400,38 +400,59 @@ class MetaWhatsAppService {
   }
 
   /**
-   * Get or initialize gym's WhatsApp wallet, resetting monthly quota if billing period rolled over
+   * Resolve the gym owner's active (or latest) subscription for shared WhatsApp add-on credits.
+   */
+  async getOwnerSubscriptionForGym(gymId: number) {
+    const { data: gym } = await supabaseAdmin
+      .from('gyms')
+      .select('owner_id')
+      .eq('id', gymId)
+      .maybeSingle();
+
+    if (!gym?.owner_id) return null;
+
+    const { data: activeSub } = await supabaseAdmin
+      .from('subscriptions')
+      .select('id, user_id, plan_id, plan_price_id, status, end_date, extra_whatsapp_credits, plans(whatsapp_quota_monthly, whatsapp_quota_yearly), plan_prices(duration_unit)')
+      .eq('user_id', gym.owner_id)
+      .in('status', ['active', 'Active', 'trial', 'Trial'])
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (activeSub) return activeSub;
+
+    const { data: latestSub } = await supabaseAdmin
+      .from('subscriptions')
+      .select('id, user_id, plan_id, plan_price_id, status, end_date, extra_whatsapp_credits, plans(whatsapp_quota_monthly, whatsapp_quota_yearly), plan_prices(duration_unit)')
+      .eq('user_id', gym.owner_id)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    return latestSub || null;
+  }
+
+  /**
+   * Get or initialize gym's WhatsApp wallet, resetting monthly quota if billing period rolled over.
+   * Add-on credits are read from the owner's subscription so all branches share one combined pool.
    */
   async getGymWallet(gymId: number) {
     try {
-      let { data: wallet, error } = await supabaseAdmin
+      let { data: wallet } = await supabaseAdmin
         .from('gym_whatsapp_wallets')
         .select('*')
         .eq('gym_id', gymId)
         .maybeSingle();
 
-      if (!wallet) {
-        // Fetch gym's active subscription plan quota
-        const { data: gym } = await supabaseAdmin
-          .from('gyms')
-          .select('owner_id')
-          .eq('id', gymId)
-          .maybeSingle();
+      const sub = await this.getOwnerSubscriptionForGym(gymId);
 
+      if (!wallet) {
         let planQuota = 100;
         let isYearly = false;
-        if (gym?.owner_id) {
-          const { data: sub } = await supabaseAdmin
-            .from('subscriptions')
-            .select('plan_id, plan_price_id, plans(whatsapp_quota_monthly, whatsapp_quota_yearly), plan_prices(duration_unit)')
-            .eq('user_id', gym.owner_id)
-            .in('status', ['active', 'Active', 'trial', 'Trial'])
-            .order('created_at', { ascending: false })
-            .limit(1)
-            .maybeSingle();
-
-          const subPlan = sub?.plans as any;
-          const subPrice = sub?.plan_prices as any;
+        if (sub) {
+          const subPlan = sub.plans as any;
+          const subPrice = sub.plan_prices as any;
           isYearly = subPrice?.duration_unit === 'year';
 
           if (isYearly) {
@@ -461,8 +482,10 @@ class MetaWhatsAppService {
         if (insertErr) {
           console.error(`Failed to initialize wallet for gym ${gymId}:`, insertErr);
         }
-        return newWallet;
+        wallet = newWallet;
       }
+
+      if (!wallet) return null;
 
       // Check if monthly quota reset is due
       if (wallet.plan_quota_reset_date && new Date(wallet.plan_quota_reset_date) < new Date()) {
@@ -485,7 +508,19 @@ class MetaWhatsAppService {
         }
       }
 
-      return wallet;
+      const sharedAddonBalance =
+        sub && typeof sub.extra_whatsapp_credits === 'number'
+          ? sub.extra_whatsapp_credits
+          : (wallet.addon_credits_balance || 0);
+
+      return {
+        ...wallet,
+        subscription_id: sub?.id ?? null,
+        subscription_status: sub?.status ?? null,
+        subscription_end_date: sub?.end_date ?? null,
+        addon_credits_balance: sharedAddonBalance,
+        shared_across_branches: Boolean(sub)
+      };
     } catch (err) {
       console.error(`Error in getGymWallet for gym ${gymId}:`, err);
       return null;
@@ -493,7 +528,7 @@ class MetaWhatsAppService {
   }
 
   /**
-   * Deduct 1 message credit from the gym's wallet
+   * Deduct 1 message credit from the gym's plan quota or the owner's shared subscription add-on balance.
    */
   private async deductCredit(walletId: number, wallet: any) {
     try {
@@ -504,6 +539,21 @@ class MetaWhatsAppService {
 
       if ((wallet.plan_quota_used || 0) < (wallet.plan_monthly_quota || 0)) {
         updates.plan_quota_used = (wallet.plan_quota_used || 0) + 1;
+      } else if (wallet.subscription_id) {
+        // Deduct from the shared subscription-level add-on balance
+        const { data: sub } = await supabaseAdmin
+          .from('subscriptions')
+          .select('extra_whatsapp_credits')
+          .eq('id', wallet.subscription_id)
+          .maybeSingle();
+
+        const currentSubCredits = sub?.extra_whatsapp_credits ?? wallet.addon_credits_balance ?? 0;
+        await supabaseAdmin
+          .from('subscriptions')
+          .update({
+            extra_whatsapp_credits: Math.max(0, currentSubCredits - 1)
+          })
+          .eq('id', wallet.subscription_id);
       } else {
         updates.addon_credits_balance = Math.max(0, (wallet.addon_credits_balance || 0) - 1);
       }
@@ -558,6 +608,23 @@ class MetaWhatsAppService {
 
     if (eventType === 'payment_reminder' && !wallet.send_payment_reminder) {
       return { success: false, code: 'PAYMENT_REMINDER_DISABLED', error: 'Payment reminder WhatsApp message is disabled in gym settings' };
+    }
+
+    // Pause automated sending if the gym owner's subscription is expired or inactive (credits stay preserved)
+    const subStatus = (wallet.subscription_status || '').toLowerCase();
+    let isSubExpiredByDate = false;
+    if (wallet.subscription_end_date) {
+      const endOfDay = new Date(wallet.subscription_end_date);
+      endOfDay.setUTCHours(23, 59, 59, 999);
+      isSubExpiredByDate = endOfDay < new Date();
+    }
+    if ((subStatus !== 'active' && subStatus !== 'trial') || isSubExpiredByDate) {
+      console.warn(`[WhatsApp] Subscription inactive/expired for gym ${gymId} (status: ${wallet.subscription_status}). Pausing message.`);
+      return {
+        success: false,
+        code: 'SUBSCRIPTION_EXPIRED',
+        error: 'Your subscription has expired. Automated WhatsApp messaging is paused, and your remaining credits are preserved until you renew.'
+      };
     }
 
     // Fetch gym's configured sender mode ('central' | 'custom')

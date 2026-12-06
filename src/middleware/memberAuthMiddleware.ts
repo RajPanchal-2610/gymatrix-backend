@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { supabaseAdmin } from '../lib/supabase';
+import { checkGymSubscriptionActive } from '../utils/gymSubscriptionCheck';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'gymatrix_member_jwt_secret_2026_super_secure';
 
@@ -47,6 +48,15 @@ export const authenticateMember = async (
 
     if (memberErr || !member || member.is_deleted) {
       return res.status(401).json({ error: 'Member account no longer exists or is disabled.' });
+    }
+
+    // Block member portal access if the gym is inactive or its owner's subscription has ended
+    const gymCheck = await checkGymSubscriptionActive(member.gym_id);
+    if (!gymCheck.allowed) {
+      return res.status(403).json({
+        error: gymCheck.message,
+        code: gymCheck.code || 'GYM_SUBSCRIPTION_INACTIVE',
+      });
     }
 
     req.member = {

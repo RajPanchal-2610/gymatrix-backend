@@ -9,6 +9,7 @@ import {
   deletePack,
   createPackOrder,
   verifyPackPayment,
+  getPackPurchaseHistory,
   sendMessage,
   getDeeplink,
   getConfig,
@@ -38,6 +39,7 @@ router.get('/logs/:gymId', getLogs);
 
 // Add-on Packs Store (Monthly & Yearly)
 router.get('/packs', getPacks);
+router.get('/packs/history/:userId', getPackPurchaseHistory);
 router.post('/packs/create-order', createPackOrder);
 router.post('/packs/verify-payment', verifyPackPayment);
 

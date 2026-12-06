@@ -5,6 +5,7 @@ import { supabaseAdmin } from '../lib/supabase';
 import { metaWhatsAppService } from '../services/metaWhatsAppService';
 import { AuthenticatedRequest } from '../middleware/authMiddleware';
 import { encryptToken, decryptToken } from '../lib/encryption';
+import { getNextInvoiceNumber } from './paymentController';
 
 const razorpay = new Razorpay({
   key_id: process.env.RAZORPAY_KEY_ID || '',
@@ -403,11 +404,58 @@ export const verifyPackPayment = async (req: Request, res: Response) => {
       expiresAt.setMonth(expiresAt.getMonth() + (pack.duration_value || 1));
     }
 
-    // 4. Record pack purchase
+    // 4. Resolve owner subscription so credits are shared across all branches
+    const ownerSub = await metaWhatsAppService.getOwnerSubscriptionForGym(Number(gymId));
+
+    // 5. Record invoice transaction for this WhatsApp pack purchase
+    const invoiceNumber = await getNextInvoiceNumber('INV');
+    let txId: string | null = null;
+
+    if (ownerSub?.id && ownerSub?.user_id) {
+      const { data: txData, error: txError } = await supabaseAdmin
+        .from('subscription_transactions')
+        .insert({
+          user_id: ownerSub.user_id,
+          subscription_id: ownerSub.id,
+          status: 'success',
+          invoice_number: invoiceNumber,
+          receipt_id: `wa_rcpt_${gymId}_${Date.now()}`,
+          currency: 'INR',
+          amount_total: pack.price,
+          amount_discount: 0,
+          amount_wallet: 0,
+          amount_paid: pack.price,
+          razorpay_order_id,
+          razorpay_payment_id,
+          razorpay_signature,
+          payment_method: 'Razorpay',
+          metadata: {
+            type: 'whatsapp_pack',
+            pack_id: pack.id,
+            pack_name: pack.name,
+            messages_credited: pack.message_count,
+            duration_unit: pack.duration_unit,
+            gym_id: gymId
+          }
+        })
+        .select('id, invoice_number')
+        .single();
+
+      if (txError) {
+        console.error('Failed to record subscription_transactions for WhatsApp pack:', txError);
+      } else {
+        txId = txData?.id ?? null;
+      }
+    }
+
+    // 6. Record pack purchase
     const { data: purchase, error: purchaseErr } = await supabaseAdmin
       .from('gym_whatsapp_pack_purchases')
       .insert({
         gym_id: gymId,
+        subscription_id: ownerSub?.id ?? null,
+        user_id: ownerSub?.user_id ?? null,
+        transaction_id: txId,
         pack_id: pack.id,
         pack_name: pack.name,
         duration_unit: pack.duration_unit,
@@ -423,17 +471,29 @@ export const verifyPackPayment = async (req: Request, res: Response) => {
 
     if (purchaseErr) throw purchaseErr;
 
-    // 5. Increment addon credits in gym wallet
-    const wallet = await metaWhatsAppService.getGymWallet(gymId);
-    const newBalance = (wallet?.addon_credits_balance || 0) + pack.message_count;
+    // 6. Increment shared add-on credits on the owner's subscription (fallback to gym wallet if no subscription)
+    let newBalance = 0;
+    if (ownerSub?.id) {
+      newBalance = (ownerSub.extra_whatsapp_credits || 0) + pack.message_count;
+      const { error: subUpdateErr } = await supabaseAdmin
+        .from('subscriptions')
+        .update({
+          extra_whatsapp_credits: newBalance
+        })
+        .eq('id', ownerSub.id);
 
-    await supabaseAdmin
-      .from('gym_whatsapp_wallets')
-      .update({
-        addon_credits_balance: newBalance,
-        updated_at: new Date().toISOString()
-      })
-      .eq('gym_id', gymId);
+      if (subUpdateErr) throw subUpdateErr;
+    } else {
+      const wallet = await metaWhatsAppService.getGymWallet(gymId);
+      newBalance = (wallet?.addon_credits_balance || 0) + pack.message_count;
+      await supabaseAdmin
+        .from('gym_whatsapp_wallets')
+        .update({
+          addon_credits_balance: newBalance,
+          updated_at: new Date().toISOString()
+        })
+        .eq('gym_id', gymId);
+    }
 
     res.json({
       success: true,
@@ -445,6 +505,52 @@ export const verifyPackPayment = async (req: Request, res: Response) => {
   } catch (error: any) {
     console.error('Error verifying WhatsApp pack payment:', error);
     res.status(500).json({ error: 'Failed to verify payment', details: error.message });
+  }
+};
+
+/**
+ * GET /api/whatsapp/packs/history/:userId
+ * Fetch WhatsApp pack purchase history across all gyms owned by the user
+ */
+export const getPackPurchaseHistory = async (req: Request, res: Response) => {
+  try {
+    const { userId } = req.params;
+    if (!userId) {
+      return res.status(400).json({ error: 'User ID is required' });
+    }
+
+    const { data: ownedGyms } = await supabaseAdmin
+      .from('gyms')
+      .select('id, name')
+      .eq('owner_id', userId);
+
+    const gymIds = (ownedGyms || []).map((g) => g.id);
+    const gymNameMap = new Map((ownedGyms || []).map((g) => [g.id, g.name]));
+
+    let query = supabaseAdmin
+      .from('gym_whatsapp_pack_purchases')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (gymIds.length > 0) {
+      query = query.or(`user_id.eq.${userId},gym_id.in.(${gymIds.join(',')})`);
+    } else {
+      query = query.eq('user_id', userId);
+    }
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const formatted = (data || []).map((row) => ({
+      ...row,
+      tx_id: row.transaction_id || null,
+      gym_name: row.gym_id ? gymNameMap.get(row.gym_id) || `Gym #${row.gym_id}` : 'Account'
+    }));
+
+    res.json(formatted);
+  } catch (error: any) {
+    console.error('Error fetching WhatsApp pack history:', error);
+    res.status(500).json({ error: 'Failed to fetch WhatsApp pack history', details: error.message });
   }
 };
 

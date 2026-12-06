@@ -19,7 +19,7 @@ const razorpay = new Razorpay({
 /**
  * Generates a sequential invoice number
  */
-const getNextInvoiceNumber = async (prefix: string = 'INV') => {
+export const getNextInvoiceNumber = async (prefix: string = 'INV') => {
   try {
     // 1. Get the last transaction that has an invoice number with this prefix
     const { data: lastTx } = await supabaseAdmin
@@ -135,6 +135,7 @@ const activateSubscriptionInDB = async (transactionId: string, planPriceId: numb
       max_gyms: plan.max_gyms + extraG,
       extra_members: extraM,
       extra_gyms: extraG,
+      extra_whatsapp_credits: existingSub.extra_whatsapp_credits || 0,
       amount: txData?.amount_total || planPrice.price
     })
     .select()
@@ -682,6 +683,31 @@ export const getInvoiceDetails = async (req: Request, res: Response) => {
     const fallbackPrefix = 'INV';
     const fallbackNumber = `${fallbackPrefix}-${new Date(tx.created_at).getFullYear()}-${tx.id.toString().substring(0, 8).toUpperCase()}`;
 
+    const isWhatsAppPack = (tx.metadata as any)?.type === 'whatsapp_pack';
+    const isExtensionAddon = !isWhatsAppPack && !!extensionDetails && typeof extensionDetails.quantity !== 'undefined' && !!extensionDetails.type;
+    const planLabel = tx.subscriptions?.plans?.name || 'Gym Subscription';
+    const planDuration = tx.subscriptions ? `${tx.subscriptions.plan_prices?.duration_value} ${tx.subscriptions.plan_prices?.duration_unit}(s)` : 'N/A';
+
+    let itemName = planLabel;
+    let itemDescription = planDuration;
+
+    if (isWhatsAppPack) {
+      itemName = `WhatsApp Pack: ${(tx.metadata as any)?.pack_name || 'Credit Pack'}`;
+      itemDescription = `${Number((tx.metadata as any)?.messages_credited || 0).toLocaleString()} Messages (${(tx.metadata as any)?.duration_unit === 'year' ? '1 Year' : '1 Month'} Validity)`;
+    } else if (isExtensionAddon) {
+      const qty = Number(extensionDetails.quantity || 0);
+      const extType = String(extensionDetails.type || 'unit');
+      itemName = `Plan Extension: Extra ${qty} ${extType}${qty > 1 ? 's' : ''}`;
+      itemDescription = `Added to ${planLabel} (${planDuration})`;
+    } else if (extensionDetails && (extensionDetails.extra_gyms || extensionDetails.extra_members)) {
+      const extras: string[] = [];
+      if (Number(extensionDetails.extra_gyms) > 0) extras.push(`+${extensionDetails.extra_gyms} Extra Gyms`);
+      if (Number(extensionDetails.extra_members) > 0) extras.push(`+${extensionDetails.extra_members} Extra Members`);
+      if (extras.length > 0) {
+        itemDescription = `${planDuration} (${extras.join(', ')})`;
+      }
+    }
+
     res.json({
       invoice: {
         number: tx.invoice_number || fallbackNumber,
@@ -697,11 +723,11 @@ export const getInvoiceDetails = async (req: Request, res: Response) => {
       },
       items: [
         {
-          name: tx.subscriptions?.plans?.name || 'Gym Subscription',
-          description: tx.subscriptions ? `${tx.subscriptions.plan_prices?.duration_value} ${tx.subscriptions.plan_prices?.duration_unit}(s)` : 'N/A',
+          name: itemName,
+          description: itemDescription,
           amount: tx.amount_total,
-          isExtension: !!extensionDetails,
-          extensionDetails
+          isExtension: !!extensionDetails || isWhatsAppPack,
+          extensionDetails: isWhatsAppPack ? tx.metadata : extensionDetails
         }
       ]
     });
@@ -725,7 +751,7 @@ export const getSubscriptionHistory = async (req: Request, res: Response) => {
       .from('subscriptions')
       .select(`
         *,
-        plans(name),
+        plans(name, max_gyms, max_members),
         plan_prices(duration_unit, duration_value)
       `)
       .eq('user_id', userId);
@@ -782,8 +808,10 @@ export const getSubscriptionHistory = async (req: Request, res: Response) => {
         start_date: s.start_date,
         end_date: s.end_date,
         status: s.status,
-        max_gyms: s.max_gyms,
-        max_members: s.max_members,
+        max_gyms: s.plans?.max_gyms ?? s.max_gyms,
+        max_members: s.plans?.max_members ?? s.max_members,
+        total_max_gyms: s.max_gyms,
+        total_max_members: s.max_members,
         created_at: s.created_at,
         duration: s.plan_prices ? `${s.plan_prices.duration_value} ${s.plan_prices.duration_unit}(s)` : 'N/A',
         addons: subAddons
