@@ -57,6 +57,14 @@ app.get('/', (req, res) => {
   res.send('Gymatrix Custom Backend API is running!');
 });
 
+app.get('/health', (_req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    uptime: Math.floor(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
+});
+
 import { supabaseAdmin } from './lib/supabase';
 
 async function initializeStorageBuckets() {
