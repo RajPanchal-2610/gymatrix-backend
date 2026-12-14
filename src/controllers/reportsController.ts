@@ -6,7 +6,7 @@ import { AuthenticatedRequest } from '../middleware/authMiddleware';
 export const getCollectionReport = async (req: AuthenticatedRequest, res: Response) => {
     try {
         const gymId = req.gymId;
-        const { startDate, endDate, groupBy = 'month' } = req.query;
+        const { startDate, endDate, groupBy = 'month', paymentMode } = req.query;
         if (!gymId) return res.status(401).json({ error: 'Unauthorized' });
 
         let query = supabaseAdmin
@@ -14,6 +14,7 @@ export const getCollectionReport = async (req: AuthenticatedRequest, res: Respon
             .select(`
                 amount, 
                 paid_at,
+                payment_mode,
                 gym_membership_payments (
                     remarks,
                     gym_members (
@@ -42,23 +43,45 @@ export const getCollectionReport = async (req: AuthenticatedRequest, res: Respon
         }
         console.log(`Found ${data?.length || 0} transactions for collection report`);
 
-        // Group by month or year for the chart
+        const normalizeMode = (mode?: string | null): string => {
+            if (!mode) return 'Cash';
+            return mode === 'Online' ? 'UPI' : mode;
+        };
+
+        const requestedMode = typeof paymentMode === 'string' && paymentMode !== 'all'
+            ? normalizeMode(paymentMode)
+            : null;
+
+        // Group by month or year for the chart, and aggregate by payment mode
         const groupedData: { [key: string]: number } = {};
+        const byPaymentModeMap: { [mode: string]: { amount: number; count: number } } = {};
         const filteredDetails: any[] = [];
+
         data?.forEach((tx: any) => {
             // Exclude Personal Training Fees
             if (tx.gym_membership_payments?.remarks === 'Personal Training Fee') {
                 return;
             }
+
+            const modeLabel = normalizeMode(tx.payment_mode);
+            const txAmount = Number(tx.amount) || 0;
+
+            if (!byPaymentModeMap[modeLabel]) {
+                byPaymentModeMap[modeLabel] = { amount: 0, count: 0 };
+            }
+            byPaymentModeMap[modeLabel].amount += txAmount;
+            byPaymentModeMap[modeLabel].count += 1;
+
+            if (requestedMode && modeLabel !== requestedMode) {
+                return;
+            }
+
             filteredDetails.push(tx);
             const date = new Date(tx.paid_at);
-            let key = '';
-            if (groupBy === 'year') {
-                key = date.getFullYear().toString();
-            } else {
-                key = date.toLocaleString('default', { month: 'short', year: '2-digit' });
-            }
-            groupedData[key] = (groupedData[key] || 0) + Number(tx.amount);
+            const key = groupBy === 'year'
+                ? date.getFullYear().toString()
+                : date.toLocaleString('default', { month: 'short', year: '2-digit' });
+            groupedData[key] = (groupedData[key] || 0) + txAmount;
         });
 
         const summary = Object.keys(groupedData).map(label => ({
@@ -66,9 +89,16 @@ export const getCollectionReport = async (req: AuthenticatedRequest, res: Respon
             amount: groupedData[label]
         }));
 
+        const byPaymentMode = Object.keys(byPaymentModeMap).map(mode => ({
+            mode,
+            amount: byPaymentModeMap[mode].amount,
+            count: byPaymentModeMap[mode].count
+        }));
+
         res.status(200).json({
             summary,
-            details: filteredDetails
+            details: filteredDetails,
+            byPaymentMode
         });
     } catch (error: any) {
         res.status(500).json({ error: error.message });

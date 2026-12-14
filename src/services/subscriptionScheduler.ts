@@ -709,6 +709,7 @@ export class SubscriptionScheduler {
             let dupQuery = supabaseAdmin
               .from('notifications')
               .select('id')
+              .eq('type', 'payment_reminder')
               .like('message', `%${memberName}%`)
               .gte('created_at', todayStart.toISOString());
 

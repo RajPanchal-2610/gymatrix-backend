@@ -577,6 +577,15 @@ export const sendMessage = async (req: Request, res: Response) => {
     });
 
     if (!result.success) {
+      const skippedCodes = [
+        'AUTOMATED_DISABLED',
+        'WELCOME_DISABLED',
+        'EXPIRY_ALERT_DISABLED',
+        'PAYMENT_REMINDER_DISABLED'
+      ];
+      if (result.code && skippedCodes.includes(result.code)) {
+        return res.status(200).json({ ...result, skipped: true });
+      }
       return res.status(400).json(result);
     }
 
