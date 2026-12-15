@@ -118,7 +118,15 @@ export class WebPushService {
   /**
    * Send notification to all subscribers of a specific gym
    */
-  async sendToGym(gymId: number, payload: PushPayload): Promise<{ sent: number; failed: number }> {
+  async sendToGym(
+    gymId: number,
+    payload: PushPayload,
+    options?: {
+      excludeUserId?: string;
+      requireFinancePermission?: boolean;
+      notificationType?: string;
+    }
+  ): Promise<{ sent: number; failed: number }> {
     try {
       const { data: subs, error } = await supabaseAdmin
         .from('push_subscriptions')
@@ -129,12 +137,92 @@ export class WebPushService {
         return { sent: 0, failed: 0 };
       }
 
+      let targetSubs = subs;
+
+      // 1. Exclude the user who triggered the action (e.g., staff who added the member)
+      if (options?.excludeUserId) {
+        targetSubs = targetSubs.filter(sub => sub.user_id !== options.excludeUserId);
+      }
+
+      if (targetSubs.length === 0) {
+        return { sent: 0, failed: 0 };
+      }
+
+      // 2. Filter by finance permission if required (e.g., payment_received / overdue_payment)
+      if (options?.requireFinancePermission) {
+        const [{ data: gym }, { data: staffRows }] = await Promise.all([
+          supabaseAdmin.from('gyms').select('owner_id').eq('id', gymId).maybeSingle(),
+          supabaseAdmin
+            .from('gym_staff')
+            .select('user_id, role_id')
+            .eq('gym_id', gymId)
+            .eq('is_deleted', false)
+            .eq('status', 'active')
+        ]);
+
+        const allowedUserIds = new Set<string>();
+        if (gym?.owner_id) {
+          allowedUserIds.add(gym.owner_id);
+        }
+
+        const roleIds = Array.from(new Set((staffRows || []).map(s => s.role_id).filter(Boolean)));
+        if (roleIds.length > 0) {
+          const { data: rolePerms } = await supabaseAdmin
+            .from('gym_role_permissions')
+            .select('role_id, permissions ( action )')
+            .in('role_id', roleIds);
+
+          const financeRoleIds = new Set(
+            (rolePerms || [])
+              .filter((rp: any) => rp.permissions?.action === 'view_payments')
+              .map((rp: any) => rp.role_id)
+          );
+
+          for (const staff of staffRows || []) {
+            if (staff.user_id && staff.role_id && financeRoleIds.has(staff.role_id)) {
+              allowedUserIds.add(staff.user_id);
+            }
+          }
+        }
+
+        targetSubs = targetSubs.filter(sub => sub.user_id && allowedUserIds.has(sub.user_id));
+      }
+
+      if (targetSubs.length === 0) {
+        return { sent: 0, failed: 0 };
+      }
+
+      // 3. Respect per-user notification_preferences if notificationType is specified
+      if (options?.notificationType) {
+        const userIds = Array.from(new Set(targetSubs.map(s => s.user_id).filter(Boolean)));
+        if (userIds.length > 0) {
+          const { data: profiles } = await supabaseAdmin
+            .from('profiles')
+            .select('id, notification_preferences')
+            .in('id', userIds);
+
+          const disabledUsers = new Set(
+            (profiles || [])
+              .filter((p: any) => p.notification_preferences?.[options.notificationType!] === false)
+              .map((p: any) => p.id)
+          );
+
+          if (disabledUsers.size > 0) {
+            targetSubs = targetSubs.filter(sub => !disabledUsers.has(sub.user_id));
+          }
+        }
+      }
+
+      if (targetSubs.length === 0) {
+        return { sent: 0, failed: 0 };
+      }
+
       const results = await Promise.allSettled(
-        subs.map(sub => this.sendToSubscription(sub, payload))
+        targetSubs.map(sub => this.sendToSubscription(sub, payload))
       );
 
       const sent = results.filter(r => r.status === 'fulfilled' && r.value === true).length;
-      const failed = subs.length - sent;
+      const failed = targetSubs.length - sent;
 
       return { sent, failed };
     } catch (error) {

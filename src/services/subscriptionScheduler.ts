@@ -4,6 +4,48 @@ import { emailService } from './emailService';
 import { metaWhatsAppService } from './metaWhatsAppService';
 import { webPushService } from './webPushService';
 
+const IST_TIMEZONE = 'Asia/Kolkata';
+
+/**
+ * Returns the current date/time parts in IST (Asia/Kolkata, UTC+05:30)
+ * regardless of the server's OS timezone (e.g. UTC in production).
+ */
+function getISTParts(date: Date = new Date()) {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: IST_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  });
+  const parts = Object.fromEntries(
+    formatter.formatToParts(date).map((p) => [p.type, p.value])
+  );
+  const hour = parts.hour === '24' ? '00' : parts.hour;
+  return {
+    year: Number(parts.year),
+    month: Number(parts.month),
+    day: Number(parts.day),
+    hour: Number(hour),
+    minute: Number(parts.minute),
+    dateStr: `${parts.year}-${parts.month}-${parts.day}`,
+    timeStr: `${hour}:${parts.minute}`
+  };
+}
+
+function addDaysToDateStr(dateStr: string, days: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().split('T')[0];
+}
+
+function getISTStartOfDayISO(dateStr: string): string {
+  return new Date(`${dateStr}T00:00:00+05:30`).toISOString();
+}
+
 interface SubscriptionWithUser {
   id: number;
   status: string;
@@ -39,21 +81,18 @@ export class SubscriptionScheduler {
     // Cron pattern: minute hour day-of-month month day-of-week
     // '* * * * *' means every minute
     cron.schedule('* * * * *', async () => {
-      const now = new Date();
-      const currentHour = now.getHours();
-      const currentMinute = now.getMinutes();
-      const currentTimeStr = `${String(currentHour).padStart(2, '0')}:${String(currentMinute).padStart(2, '0')}`;
+      const ist = getISTParts();
 
-      // Expiring subscriptions (global check) - run once daily at 7:00 AM
-      if (currentHour === 7 && currentMinute === 0) {
+      // Expiring subscriptions (global check) - run once daily at 7:00 AM IST
+      if (ist.hour === 7 && ist.minute === 0) {
         await this.checkExpiringSubscriptions();
       }
 
-      await this.checkExpiringGymMemberships(currentTimeStr);
-      await this.checkOverdueGymPayments(currentTimeStr);
+      await this.checkExpiringGymMemberships(ist.timeStr);
+      await this.checkOverdueGymPayments(ist.timeStr);
     });
 
-    console.log('✅ Subscription scheduler started - checks every minute for matching gym preferred times (HH:mm)');
+    console.log('✅ Subscription scheduler started - checks every minute in IST (Asia/Kolkata) for matching gym preferred times (HH:mm)');
   }
 
   /**
@@ -441,16 +480,12 @@ export class SubscriptionScheduler {
 
         if (dayChecks.length === 0) continue;
 
+        const todayIST = getISTParts().dateStr;
+
         for (const check of dayChecks) {
-          const targetDate = new Date();
-          targetDate.setDate(targetDate.getDate() + check.offset);
+          const targetDateStr = addDaysToDateStr(todayIST, check.offset);
 
-          const startOfDay = new Date(targetDate);
-          startOfDay.setHours(0, 0, 0, 0);
-          const endOfDay = new Date(targetDate);
-          endOfDay.setHours(23, 59, 59, 999);
-
-          // Query membership history for this gym matching this date
+          // Query membership history for this gym matching this IST date
           const { data: histories, error: histError } = await supabaseAdmin
             .from('gym_membership_history')
             .select(`
@@ -474,8 +509,8 @@ export class SubscriptionScheduler {
             `)
             .eq('gym_id', gym.id)
             .is('renewed_at', null)
-            .gte('end_date', startOfDay.toISOString())
-            .lte('end_date', endOfDay.toISOString());
+            .gte('end_date', targetDateStr)
+            .lte('end_date', `${targetDateStr}T23:59:59.999Z`);
 
           if (histError) {
             console.error(`❌ Error fetching memberships for gym ${gym.id}, offset ${check.offset}:`, histError);
@@ -648,6 +683,9 @@ export class SubscriptionScheduler {
           .eq('gym_id', gym.id)
           .maybeSingle();
 
+        const todayIST = getISTParts().dateStr;
+        const todayStartISO = getISTStartOfDayISO(todayIST);
+
         // 1. Check Upcoming & Due Today Payment Reminders
         const advanceDays = Array.isArray(wallet?.payment_reminder_days) && wallet.payment_reminder_days.length > 0
           ? wallet.payment_reminder_days
@@ -655,9 +693,7 @@ export class SubscriptionScheduler {
               ? overdueConfig.before_days
               : [1, 0]);
         for (const d of advanceDays) {
-          const targetDate = new Date();
-          targetDate.setDate(targetDate.getDate() + d);
-          const targetDateStr = targetDate.toISOString().split('T')[0];
+          const targetDateStr = addDaysToDateStr(todayIST, d);
 
           const { data: upcomingPayments } = await supabaseAdmin
             .from('gym_membership_payments')
@@ -703,15 +739,12 @@ export class SubscriptionScheduler {
             const targetGymId = staffUserId ? null : payment.gym_id;
             const targetUserId = staffUserId || null;
 
-            const todayStart = new Date();
-            todayStart.setHours(0, 0, 0, 0);
-
             let dupQuery = supabaseAdmin
               .from('notifications')
               .select('id')
               .eq('type', 'payment_reminder')
               .like('message', `%${memberName}%`)
-              .gte('created_at', todayStart.toISOString());
+              .gte('created_at', todayStartISO);
 
             if (targetGymId) {
               dupQuery = dupQuery.eq('gym_id', targetGymId);
@@ -814,7 +847,7 @@ export class SubscriptionScheduler {
           .eq('gym_id', gym.id)
           .in('payment_status', ['unpaid', 'partial'])
           .gt('due_amount', 0)
-          .lt('billing_date', today.toISOString().split('T')[0]);
+          .lt('billing_date', todayIST);
 
         if (paymentError) {
           console.error(`❌ Error fetching overdue payments for gym ${gym.id}:`, paymentError);
@@ -824,13 +857,9 @@ export class SubscriptionScheduler {
         if (!payments || payments.length === 0) continue;
 
         for (const payment of payments) {
-          const paymentBillingDate = new Date(payment.billing_date);
-          const todayMidnight = new Date();
-          todayMidnight.setHours(0, 0, 0, 0);
-          paymentBillingDate.setHours(0, 0, 0, 0);
-
-          const diffTime = todayMidnight.getTime() - paymentBillingDate.getTime();
-          const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
+          const [ty, tm, td] = todayIST.split('-').map(Number);
+          const [by, bm, bd] = String(payment.billing_date).split('T')[0].split('-').map(Number);
+          const diffDays = Math.round((Date.UTC(ty, tm - 1, td) - Date.UTC(by, bm - 1, bd)) / (1000 * 60 * 60 * 24));
 
           // Option B (Strict): Only trigger on exact multiples of intervalDays after due date
           // e.g., for intervalDays = 7, trigger only on days 7, 14, 21, 28... after due date (never on day 1..6)
@@ -850,15 +879,12 @@ export class SubscriptionScheduler {
           const targetUserId = staffUserId || null;
 
           // Check if an overdue notification was already sent today for this member
-          const todayStart = new Date();
-          todayStart.setHours(0, 0, 0, 0);
-
           let dupQuery = supabaseAdmin
             .from('notifications')
             .select('id')
             .eq('type', 'overdue_payment')
             .like('message', `%${memberName}%`)
-            .gte('created_at', todayStart.toISOString());
+            .gte('created_at', todayStartISO);
 
           if (targetGymId) {
             dupQuery = dupQuery.eq('gym_id', targetGymId);

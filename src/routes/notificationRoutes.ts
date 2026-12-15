@@ -245,4 +245,53 @@ router.post('/push/test', authenticate, async (req: AuthenticatedRequest, res) =
   }
 });
 
+/**
+ * POST /api/notifications/push/send
+ * Dispatch a background Chrome Web Push notification for live gym events (e.g. new_member, payment_received)
+ */
+router.post('/push/send', authenticate, async (req: AuthenticatedRequest, res) => {
+  try {
+    const userId = req.user?.id;
+    const { gymId: bodyGymId, title, body, url, tag, type } = req.body;
+    const gymId = req.gymId || (bodyGymId ? Number(bodyGymId) : null);
+
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
+
+    if (!gymId || !title || !body) {
+      return res.status(400).json({ success: false, message: 'gymId, title, and body are required' });
+    }
+
+    const requireFinancePermission = type === 'payment_received' || type === 'overdue_payment';
+
+    const result = await webPushService.sendToGym(
+      gymId,
+      {
+        title,
+        body,
+        url: url || '/notifications',
+        tag: tag || `gymatrix-notif-${Date.now()}`
+      },
+      {
+        excludeUserId: userId,
+        requireFinancePermission,
+        notificationType: type
+      }
+    );
+
+    res.json({
+      success: true,
+      result
+    });
+  } catch (error: any) {
+    console.error('Error in /push/send:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to dispatch push notification',
+      error: error.message
+    });
+  }
+});
+
 export default router;
