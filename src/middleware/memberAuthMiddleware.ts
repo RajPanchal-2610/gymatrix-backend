@@ -2,8 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { supabaseAdmin } from '../lib/supabase';
 import { checkGymSubscriptionActive } from '../utils/gymSubscriptionCheck';
-
-const JWT_SECRET = process.env.JWT_SECRET || 'gymatrix_member_jwt_secret_2026_super_secure';
+import { JWT_SECRET } from '../lib/jwt';
 
 export interface AuthenticatedMemberRequest extends Request {
   member?: {

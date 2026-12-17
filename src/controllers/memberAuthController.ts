@@ -4,8 +4,7 @@ import jwt from 'jsonwebtoken';
 import { supabaseAdmin } from '../lib/supabase';
 import { AuthenticatedMemberRequest } from '../middleware/memberAuthMiddleware';
 import { checkGymSubscriptionActive } from '../utils/gymSubscriptionCheck';
-
-const JWT_SECRET = process.env.JWT_SECRET || 'gymatrix_member_jwt_secret_2026_super_secure';
+import { JWT_SECRET } from '../lib/jwt';
 
 // Helper to normalize phone numbers (extract last 10 digits)
 const extract10Digits = (phone: string): string => {
