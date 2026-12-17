@@ -13,27 +13,19 @@ import * as tournamentService from '../services/tournamentService';
  */
 export const getMasterData = async (req: Request, res: Response) => {
     try {
-        // Fetch categories
-        const { data: categories, error: catError } = await supabaseAdmin
-            .from('tournament_categories')
-            .select('*')
-            .order('name');
+        // Fetch categories, formats, and mappings in parallel
+        const [
+            { data: categories, error: catError },
+            { data: formats, error: fmtError },
+            { data: mappings, error: mapError },
+        ] = await Promise.all([
+            supabaseAdmin.from('tournament_categories').select('*').order('name'),
+            supabaseAdmin.from('tournament_formats').select('*').order('name'),
+            supabaseAdmin.from('tournament_category_formats').select('category_id, format_id'),
+        ]);
 
         if (catError) throw catError;
-
-        // Fetch formats
-        const { data: formats, error: fmtError } = await supabaseAdmin
-            .from('tournament_formats')
-            .select('*')
-            .order('name');
-
         if (fmtError) throw fmtError;
-
-        // Fetch mappings
-        const { data: mappings, error: mapError } = await supabaseAdmin
-            .from('tournament_category_formats')
-            .select('category_id, format_id');
-
         if (mapError) throw mapError;
 
         // Build a map of category_id → allowed format_ids
@@ -45,6 +37,7 @@ export const getMasterData = async (req: Request, res: Response) => {
             categoryFormats[m.category_id].push(m.format_id);
         }
 
+        res.set('Cache-Control', 'public, max-age=300');
         res.json({ categories, formats, categoryFormats });
     } catch (error: any) {
         console.error('Get master data error:', error);
