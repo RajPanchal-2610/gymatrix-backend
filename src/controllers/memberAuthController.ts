@@ -12,6 +12,79 @@ const extract10Digits = (phone: string): string => {
   return digits.length >= 10 ? digits.slice(-10) : digits;
 };
 
+const formatMemberSessionPayload = (member: any) => {
+  const gymInfo = Array.isArray(member.gyms) ? member.gyms[0] : member.gyms;
+  const planInfo = Array.isArray(member.gym_membership_plans)
+    ? member.gym_membership_plans[0]
+    : member.gym_membership_plans;
+
+  return {
+    id: member.id,
+    full_name: member.full_name,
+    phone: member.phone,
+    email: member.email,
+    image_url: member.image_url,
+    gym_id: member.gym_id,
+    gym_name: gymInfo?.name || 'Gymatrix Gym',
+    gym_logo: gymInfo?.logo_url || null,
+    status: member.status,
+    expiry_date: member.expiry_date,
+    plan_name: planInfo?.name || 'No Active Plan',
+    upi_settings: gymInfo?.notification_settings?.upi_settings || null,
+  };
+};
+
+const signMemberToken = (member: any) =>
+  jwt.sign(
+    {
+      id: member.id,
+      gym_id: member.gym_id,
+      phone: member.phone,
+      role: 'MEMBER',
+    },
+    JWT_SECRET,
+    { expiresIn: '30d' }
+  );
+
+const getAvailableGymsForPhone = async (phone: string) => {
+  const last10 = extract10Digits(phone);
+  if (last10.length < 10) return [];
+
+  const { data: rows, error } = await supabaseAdmin
+    .from('gym_members')
+    .select('id, gym_id, status, gyms ( id, name, logo_url, is_active )')
+    .eq('is_deleted', false)
+    .ilike('phone', `%${last10}%`);
+
+  if (error || !rows) return [];
+
+  const seenGymIds = new Set<number>();
+  const gymsList: Array<{
+    member_id: number;
+    gym_id: number;
+    gym_name: string;
+    gym_logo: string | null;
+    member_status: string;
+  }> = [];
+
+  for (const row of rows) {
+    const gymInfo = Array.isArray(row.gyms) ? row.gyms[0] : row.gyms;
+    if (!gymInfo || gymInfo.is_active === false || seenGymIds.has(row.gym_id)) {
+      continue;
+    }
+    seenGymIds.add(row.gym_id);
+    gymsList.push({
+      member_id: row.id,
+      gym_id: row.gym_id,
+      gym_name: gymInfo.name || 'Gymatrix Gym',
+      gym_logo: gymInfo.logo_url || null,
+      member_status: row.status,
+    });
+  }
+
+  return gymsList;
+};
+
 // 1. REGISTER MEMBER (Phone + Password)
 export const registerMember = async (req: Request, res: Response) => {
   try {
@@ -209,27 +282,43 @@ export const loginMember = async (req: Request, res: Response) => {
       });
     }
 
-    const member = members[0];
-
-    if (!member.password_hash) {
+    const membersWithPassword = members.filter((m: any) => !!m.password_hash);
+    if (membersWithPassword.length === 0) {
       return res.status(400).json({
         error: "You haven't set a password yet. Please click 'Register / Set Password' to activate your account.",
         needsRegistration: true,
       });
     }
 
-    // Compare entered password with stored bcrypt hash
-    const isPasswordValid = await bcrypt.compare(password, member.password_hash);
-    if (!isPasswordValid) {
+    // Match password against any gym membership row with that phone number
+    const passwordMatches: any[] = [];
+    for (const candidate of membersWithPassword) {
+      const valid = await bcrypt.compare(password, candidate.password_hash);
+      if (valid) {
+        passwordMatches.push(candidate);
+      }
+    }
+
+    if (passwordMatches.length === 0) {
       return res.status(401).json({ error: 'Incorrect password. Please try again.' });
     }
 
-    // Block member login if the gym is inactive or its owner's subscription has ended
-    const gymCheck = await checkGymSubscriptionActive(member.gym_id);
-    if (!gymCheck.allowed) {
+    // Prefer a matching gym whose subscription is active
+    let member: any = null;
+    let lastBlockedCheck: any = null;
+    for (const candidate of passwordMatches) {
+      const gymCheck = await checkGymSubscriptionActive(candidate.gym_id);
+      if (gymCheck.allowed) {
+        member = candidate;
+        break;
+      }
+      lastBlockedCheck = gymCheck;
+    }
+
+    if (!member) {
       return res.status(403).json({
-        error: gymCheck.message,
-        code: gymCheck.code || 'GYM_SUBSCRIPTION_INACTIVE',
+        error: lastBlockedCheck?.message || 'Gym subscription is inactive.',
+        code: lastBlockedCheck?.code || 'GYM_SUBSCRIPTION_INACTIVE',
       });
     }
 
@@ -239,44 +328,87 @@ export const loginMember = async (req: Request, res: Response) => {
       .update({ last_login: new Date().toISOString() })
       .eq('id', member.id);
 
-    // Sign JWT token
-    const token = jwt.sign(
-      {
-        id: member.id,
-        gym_id: member.gym_id,
-        phone: member.phone,
-        role: 'MEMBER',
-      },
-      JWT_SECRET,
-      { expiresIn: '30d' }
-    );
-
-    const gymInfo = Array.isArray(member.gyms) ? member.gyms[0] : member.gyms;
-    const planInfo = Array.isArray(member.gym_membership_plans)
-      ? member.gym_membership_plans[0]
-      : member.gym_membership_plans;
+    const token = signMemberToken(member);
+    const availableGyms = await getAvailableGymsForPhone(member.phone);
 
     return res.json({
       message: 'Login successful',
       token,
-      member: {
-        id: member.id,
-        full_name: member.full_name,
-        phone: member.phone,
-        email: member.email,
-        image_url: member.image_url,
-        gym_id: member.gym_id,
-        gym_name: gymInfo?.name || 'Gymatrix Gym',
-        gym_logo: gymInfo?.logo_url || null,
-        status: member.status,
-        expiry_date: member.expiry_date,
-        plan_name: planInfo?.name || 'No Active Plan',
-        upi_settings: gymInfo?.notification_settings?.upi_settings || null,
-      },
+      member: formatMemberSessionPayload(member),
+      available_gyms: availableGyms,
     });
   } catch (error: any) {
     console.error('Member login error:', error);
     res.status(500).json({ error: error.message || 'Login failed' });
+  }
+};
+
+// 2b. SWITCH ACTIVE GYM FOR LOGGED-IN MEMBER
+export const switchMemberGym = async (req: AuthenticatedMemberRequest, res: Response) => {
+  try {
+    const memberPhone = req.member?.phone;
+    const targetGymId = Number(req.body?.gymId);
+
+    if (!memberPhone || !targetGymId || isNaN(targetGymId)) {
+      return res.status(400).json({ error: 'Valid gymId is required' });
+    }
+
+    const last10 = extract10Digits(memberPhone);
+    const { data: candidates, error: searchErr } = await supabaseAdmin
+      .from('gym_members')
+      .select(`
+        id,
+        gym_id,
+        full_name,
+        phone,
+        email,
+        status,
+        expiry_date,
+        image_url,
+        gym_membership_plans (
+          id,
+          name,
+          price
+        ),
+        gyms (
+          id,
+          name,
+          logo_url,
+          notification_settings
+        )
+      `)
+      .eq('gym_id', targetGymId)
+      .eq('is_deleted', false)
+      .ilike('phone', `%${last10}%`)
+      .limit(1);
+
+    if (searchErr) throw searchErr;
+    const targetMember = candidates?.[0];
+
+    if (!targetMember) {
+      return res.status(404).json({ error: 'Membership not found for this gym' });
+    }
+
+    const gymCheck = await checkGymSubscriptionActive(targetMember.gym_id);
+    if (!gymCheck.allowed) {
+      return res.status(403).json({
+        error: gymCheck.message,
+        code: gymCheck.code || 'GYM_SUBSCRIPTION_INACTIVE',
+      });
+    }
+
+    const token = signMemberToken(targetMember);
+    const availableGyms = await getAvailableGymsForPhone(targetMember.phone);
+
+    return res.json({
+      message: 'Switched gym successfully',
+      token,
+      member: formatMemberSessionPayload(targetMember),
+      available_gyms: availableGyms,
+    });
+  } catch (error: any) {
+    console.error('Switch member gym error:', error);
+    res.status(500).json({ error: error.message || 'Failed to switch gym' });
   }
 };
 
@@ -523,6 +655,8 @@ export const getMemberDashboardData = async (req: AuthenticatedMemberRequest, re
       daysRemaining = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
     }
 
+    const availableGyms = await getAvailableGymsForPhone(member.phone);
+
     res.json({
       member,
       daysRemaining,
@@ -530,6 +664,7 @@ export const getMemberDashboardData = async (req: AuthenticatedMemberRequest, re
       payments: payments || [],
       workoutPlan: activeWorkoutPlan,
       dietPlan: activeDietPlan,
+      availableGyms,
     });
   } catch (error: any) {
     console.error('Member dashboard error:', error);

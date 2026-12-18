@@ -35,6 +35,7 @@ export interface MetaConfig {
   access_token: string;
   webhook_verify_token: string;
   default_country_code: string;
+  credit_allocation_mode?: 'shared' | 'per_gym';
   templates: {
     welcome: string;
     membership_expiring: string;
@@ -79,6 +80,7 @@ class MetaWhatsAppService {
           access_token: process.env.META_WA_ACCESS_TOKEN || '',
           webhook_verify_token: process.env.META_WA_WEBHOOK_VERIFY_TOKEN || 'gymatrix_meta_webhook_secret_2026',
           default_country_code: '91',
+          credit_allocation_mode: 'shared',
           templates: {
             welcome: 'gym_member_welcome_v1',
             membership_expiring: 'gym_membership_expiry_v1',
@@ -87,7 +89,10 @@ class MetaWhatsAppService {
         };
       }
 
-      return data.value as MetaConfig;
+      return {
+        ...(data.value as MetaConfig),
+        credit_allocation_mode: (data.value as MetaConfig).credit_allocation_mode || 'shared',
+      };
     } catch (err) {
       console.error('Error fetching Meta WhatsApp config:', err);
       return {
@@ -97,6 +102,7 @@ class MetaWhatsAppService {
         access_token: '',
         webhook_verify_token: 'gymatrix_meta_webhook_secret_2026',
         default_country_code: '91',
+        credit_allocation_mode: 'shared',
         templates: {
           welcome: 'gym_member_welcome_v1',
           membership_expiring: 'gym_membership_expiry_v1',
@@ -513,8 +519,38 @@ class MetaWhatsAppService {
           ? sub.extra_whatsapp_credits
           : (wallet.addon_credits_balance || 0);
 
+      const metaConfig = await this.getMetaConfig();
+      const creditMode: 'shared' | 'per_gym' = metaConfig.credit_allocation_mode || 'shared';
+      const ownPlanQuotaUsed = wallet.plan_quota_used || 0;
+      let effectivePlanQuotaUsed = ownPlanQuotaUsed;
+
+      if (creditMode === 'shared' && sub?.user_id) {
+        const { data: ownerGyms } = await supabaseAdmin
+          .from('gyms')
+          .select('id')
+          .eq('owner_id', sub.user_id);
+
+        if (ownerGyms && ownerGyms.length > 1) {
+          const gymIds = ownerGyms.map((g: any) => g.id);
+          const { data: allWallets } = await supabaseAdmin
+            .from('gym_whatsapp_wallets')
+            .select('plan_quota_used')
+            .in('gym_id', gymIds);
+
+          if (allWallets) {
+            effectivePlanQuotaUsed = allWallets.reduce(
+              (sum: number, w: any) => sum + (w.plan_quota_used || 0),
+              0
+            );
+          }
+        }
+      }
+
       return {
         ...wallet,
+        plan_quota_used: effectivePlanQuotaUsed,
+        own_plan_quota_used: ownPlanQuotaUsed,
+        credit_allocation_mode: creditMode,
         subscription_id: sub?.id ?? null,
         subscription_status: sub?.status ?? null,
         subscription_end_date: sub?.end_date ?? null,
@@ -538,7 +574,8 @@ class MetaWhatsAppService {
       };
 
       if ((wallet.plan_quota_used || 0) < (wallet.plan_monthly_quota || 0)) {
-        updates.plan_quota_used = (wallet.plan_quota_used || 0) + 1;
+        const currentOwnUsed = wallet.own_plan_quota_used ?? wallet.plan_quota_used ?? 0;
+        updates.plan_quota_used = currentOwnUsed + 1;
       } else if (wallet.subscription_id) {
         // Deduct from the shared subscription-level add-on balance
         const { data: sub } = await supabaseAdmin

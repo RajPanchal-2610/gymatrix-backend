@@ -30,9 +30,51 @@ export const getWallet = async (req: Request, res: Response) => {
 
     const { data: gymData } = await supabaseAdmin
       .from('gyms')
-      .select('notification_settings')
+      .select('owner_id, notification_settings')
       .eq('id', gymId)
       .maybeSingle();
+
+    let branchUsage: Array<{
+      gym_id: number;
+      gym_name: string;
+      plan_quota_used: number;
+      plan_monthly_quota: number;
+      total_messages_sent: number;
+      is_current: boolean;
+    }> = [];
+
+    if (gymData?.owner_id) {
+      const { data: ownerGyms } = await supabaseAdmin
+        .from('gyms')
+        .select('id, name')
+        .eq('owner_id', gymData.owner_id)
+        .order('id', { ascending: true });
+
+      if (ownerGyms && ownerGyms.length > 0) {
+        const gymIds = ownerGyms.map((g: any) => g.id);
+        const { data: wallets } = await supabaseAdmin
+          .from('gym_whatsapp_wallets')
+          .select('gym_id, plan_quota_used, plan_monthly_quota, total_messages_sent')
+          .in('gym_id', gymIds);
+
+        const walletMap = new Map<number, any>();
+        for (const w of wallets || []) {
+          walletMap.set(w.gym_id, w);
+        }
+
+        branchUsage = ownerGyms.map((g: any) => {
+          const w = walletMap.get(g.id);
+          return {
+            gym_id: g.id,
+            gym_name: g.name,
+            plan_quota_used: w?.plan_quota_used || 0,
+            plan_monthly_quota: w?.plan_monthly_quota || 0,
+            total_messages_sent: w?.total_messages_sent || 0,
+            is_current: g.id === gymId,
+          };
+        });
+      }
+    }
 
     const expiryTime = gymData?.notification_settings?.membership_expiry?.preferred_time || '07:00';
     const paymentTime = gymData?.notification_settings?.overdue_payment?.preferred_time || '07:00';
@@ -56,7 +98,10 @@ export const getWallet = async (req: Request, res: Response) => {
       payment_due_grace_days: graceDays,
       new_member_due_days: graceDays,
       available_plan_credits: availablePlan,
-      available_total: availableTotal
+      available_total: availableTotal,
+      credit_allocation_mode: wallet.credit_allocation_mode || 'shared',
+      own_plan_quota_used: wallet.own_plan_quota_used ?? wallet.plan_quota_used ?? 0,
+      branch_usage: branchUsage
     });
   } catch (error: any) {
     console.error('Error fetching wallet:', error);
