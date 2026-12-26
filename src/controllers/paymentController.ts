@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
 import Razorpay from 'razorpay';
 import crypto from 'crypto';
+import { isSubscriptionEndDateExpired } from '../utils/gymSubscriptionCheck';
 
 dotenv.config();
 
@@ -759,6 +760,26 @@ export const getSubscriptionHistory = async (req: Request, res: Response) => {
     if (subsError) {
       console.error("Error fetching subs for history:", subsError);
       return res.status(500).json({ error: 'Failed to fetch subscriptions' });
+    }
+
+    // Lazily mark any past-due active/trial subscriptions as expired
+    const expiredIds = (subs || [])
+      .filter((s) => {
+        const st = (s.status || '').toLowerCase();
+        return (st === 'active' || st === 'trial') && isSubscriptionEndDateExpired(s.end_date);
+      })
+      .map((s) => s.id);
+
+    if (expiredIds.length > 0) {
+      await supabaseAdmin
+        .from('subscriptions')
+        .update({ status: 'expired' })
+        .in('id', expiredIds);
+      for (const s of subs || []) {
+        if (expiredIds.includes(s.id)) {
+          s.status = 'expired';
+        }
+      }
     }
 
     // 2. Fetch Extension Add-ons and Transactions for these subscriptions

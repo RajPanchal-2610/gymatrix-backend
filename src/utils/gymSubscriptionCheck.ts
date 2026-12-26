@@ -7,6 +7,61 @@ export interface GymSubscriptionCheckResult {
 }
 
 /**
+ * Checks whether a subscription end_date has passed (allowing through the end of the day for date-only strings).
+ */
+export function isSubscriptionEndDateExpired(endDateValue?: string | null): boolean {
+  if (!endDateValue) return false;
+  const endStr = String(endDateValue);
+  const endDate = new Date(endStr);
+  if (isNaN(endDate.getTime())) return false;
+  if (!endStr.includes('T')) {
+    endDate.setHours(23, 59, 59, 999);
+  }
+  return endDate.getTime() < Date.now();
+}
+
+/**
+ * Fetches the owner's latest subscription if it is active/trial and not expired.
+ * Lazily marks past-due active/trial subscriptions as 'expired' in the database.
+ */
+export async function getActiveOwnerSubscription(ownerId: string): Promise<{
+  id: number;
+  status: string;
+  end_date: string | null;
+} | null> {
+  const { data: sub, error: subErr } = await supabaseAdmin
+    .from('subscriptions')
+    .select('id, status, end_date')
+    .eq('user_id', ownerId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (subErr || !sub) {
+    return null;
+  }
+
+  const status = (sub.status || '').toLowerCase();
+  const isStatusAllowed = status === 'active' || status === 'trial';
+  const isExpired = isSubscriptionEndDateExpired(sub.end_date);
+
+  if (isStatusAllowed && isExpired) {
+    await supabaseAdmin
+      .from('subscriptions')
+      .update({ status: 'expired' })
+      .eq('id', sub.id)
+      .in('status', ['active', 'trial', 'Active', 'Trial']);
+    return null;
+  }
+
+  if (!isStatusAllowed) {
+    return null;
+  }
+
+  return sub;
+}
+
+/**
  * Verifies that a gym is active and its owner's subscription has not expired.
  */
 export async function checkGymSubscriptionActive(
@@ -38,39 +93,8 @@ export async function checkGymSubscriptionActive(
     return { allowed: true };
   }
 
-  const { data: sub, error: subErr } = await supabaseAdmin
-    .from('subscriptions')
-    .select('id, status, end_date')
-    .eq('user_id', gym.owner_id)
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  if (subErr || !sub) {
-    return {
-      allowed: false,
-      code: 'GYM_SUBSCRIPTION_INACTIVE',
-      message: "Your gym's portal is currently unavailable. Please contact your gym management.",
-    };
-  }
-
-  const status = (sub.status || '').toLowerCase();
-  const isStatusAllowed = status === 'active' || status === 'trial';
-
-  let isExpired = false;
-  if (sub.end_date) {
-    const endStr = String(sub.end_date);
-    const endDate = new Date(endStr);
-    if (!isNaN(endDate.getTime())) {
-      // If end_date is a date-only string (YYYY-MM-DD), allow through the end of that day
-      if (!endStr.includes('T')) {
-        endDate.setHours(23, 59, 59, 999);
-      }
-      isExpired = endDate.getTime() < Date.now();
-    }
-  }
-
-  if (!isStatusAllowed || isExpired) {
+  const sub = await getActiveOwnerSubscription(gym.owner_id);
+  if (!sub) {
     return {
       allowed: false,
       code: 'GYM_SUBSCRIPTION_INACTIVE',

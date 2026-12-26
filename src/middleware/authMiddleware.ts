@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { supabaseAdmin } from '../lib/supabase';
+import { getActiveOwnerSubscription } from '../utils/gymSubscriptionCheck';
 
 // Extend Express Request to include our custom injected data
 export interface AuthenticatedRequest extends Request {
@@ -175,17 +176,10 @@ export const requireFeature = (featureKey: string) => {
 
                 const ownerId = gym.owner_id;
 
-                // 2. Get active subscription for the owner
-                const { data: sub, error: subError } = await supabaseAdmin
-                    .from('subscriptions')
-                    .select('id')
-                    .eq('user_id', ownerId)
-                    .eq('status', 'active')
-                    .order('created_at', { ascending: false })
-                    .limit(1)
-                    .maybeSingle();
+                // 2. Get active/non-expired subscription for the owner (lazily marks expired ones)
+                const sub = await getActiveOwnerSubscription(ownerId);
 
-                if (subError || !sub) {
+                if (!sub) {
                     return res.status(403).json({ error: 'Access Denied: No active subscription found for this gym' });
                 }
 
